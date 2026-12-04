@@ -20,6 +20,37 @@
 {% endwith %}
 {% if error %}<div class="flash error">记录核对异常：{{ error }}</div>{% endif %}
 
+<section id="pull-panel" class="pull-panel" aria-labelledby="pull-panel-title">
+  <h2 id="pull-panel-title">须撤下提醒
+    <span id="pull-conn" class="pull-conn" data-state="live">
+      <span class="pull-conn-dot" aria-hidden="true"></span><span class="pull-conn-text">自动更新中 · 每 4 秒</span>
+    </span>
+  </h2>
+  <ul id="pull-list" class="pull-list">
+    {% for a in pull_alerts %}
+    <li class="pull-item" data-alert-id="{{ a.id }}" data-bucket-id="{{ a.bucket_id }}">
+      <span class="pull-item-tag">须撤下</span>
+      <span class="pull-item-bucket">{{ a.bucket_name }}</span>
+      <span class="pull-item-reason">{{ a.reason }}</span>
+      <span class="pull-item-time" title="提示实例 #{{ a.id }}">{{ a.created_at }} UTC · #{{ a.id }}</span>
+      <form class="pull-confirm-form" method="post"
+            action="{{ url_for('confirm_pull_alert', alert_id=a.id) }}"
+            data-pull-confirm data-alert-id="{{ a.id }}">
+        <button type="submit" class="small">已撤下</button>
+      </form>
+    </li>
+    {% else %}
+    <li class="pull-empty">当前没有待撤下的桶。</li>
+    {% endfor %}
+  </ul>
+  <p class="hint">自动更新只查询撤下状态：清单没变就不重发、不重算称量流水，也不会打断正在填写的加料或转倒。
+    点「已撤下」确认的是页面上当前这一条提示；若同一桶清掉旧提示后再次被标记，迟到的旧确认会被退回并显示新提示。
+    断线恢复后会自动同步当前待撤下的桶。</p>
+</section>
+<script type="application/json" id="pull-bootstrap">{{ {"rev": pull_rev, "alerts": pull_alerts} | tojson }}</script>
+<div id="pull-toasts" class="pull-toasts" aria-live="polite"></div>
+<script src="{{ url_for('static', filename='pull.js') }}" defer></script>
+
 <section>
   <h2>一、目标配比（上机配方）</h2>
   {% if recipe %}
@@ -58,14 +89,18 @@
   <table class="grid">
     <tr><th>桶</th><th>容量</th><th>现墨量</th><th>当前配比（各色克数 / 实际% / 目标%）</th><th>结论</th></tr>
     {% for b in buckets %}
-    <tr>
+    <tr data-bucket-row="{{ b.id }}">
       <td><strong>{{ b.name }}</strong>
-        {% if b.must_pull %}
-        <span class="pull">须撤下</span>
-        <form method="post" action="{{ url_for('clear_pull', bucket_id=b.id) }}" class="inline">
-          <button type="submit" class="small">已撤下，取消标记</button>
-        </form>
-        {% endif %}
+        <span class="pull-slot" data-pull-slot="{{ b.id }}">
+          {% if b.pull_alert %}
+          <span class="pull" data-alert-id="{{ b.pull_alert.id }}">须撤下</span>
+          <form class="inline pull-confirm-form" method="post"
+                action="{{ url_for('confirm_pull_alert', alert_id=b.pull_alert.id) }}"
+                data-pull-confirm data-alert-id="{{ b.pull_alert.id }}">
+            <button type="submit" class="small">已撤下</button>
+          </form>
+          {% endif %}
+        </span>
       </td>
       <td>{{ '%g'|format(b.capacity) }} 克</td>
       <td>{{ '%.2f'|format(b.total) }} 克</td>

@@ -98,7 +98,72 @@ N=$(printf '%s' "$H" | grep -o 'class="ok">合格<' | wc -l)
 N=$(printf '%s' "$H" | grep -o 'class="pull"' | wc -l)
 [ "$N" = "0" ] && { echo "PASS  撤下标记已取消"; PASS=$((PASS+1)); } || { echo "FAIL  撤下标记已取消（实际 $N）"; FAIL=$((FAIL+1)); }
 
-rm -f "$JAR"
+echo "== 12. 再次更正 蓝200→150：产生新的撤下提示，/api/pulls 只查撤下状态 =="
+req "$BASE/ops/2/correct" --data-urlencode 'grams=150' >/dev/null
+P=$(curl -sS "$BASE/api/pulls")
+N=$(printf '%s' "$P" | grep -oE '"status"[[:space:]]*:[[:space:]]*"open"' | wc -l)
+[ "$N" = "3" ] && { echo "PASS  轮询返回 3 条开放提示"; PASS=$((PASS+1)); } || { echo "FAIL  轮询开放提示数=$N（应为 3）"; FAIL=$((FAIL+1)); }
+check "轮询清单含 A/B/C 桶" "$P" '"bucket_name":"A桶"'
+REV=$(printf '%s' "$P" | grep -oE '"rev"[[:space:]]*:[[:space:]]*[0-9]+' | head -1 | grep -oE '[0-9]+')
+IDS=$(printf '%s' "$P" | grep -oE '"id"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+')
+AID=$(printf '%s' "$IDS" | head -1)
+[ -n "$REV" ] && [ -n "$AID" ] && { echo "PASS  解析到 rev=$REV 与首条提示 id=$AID"; PASS=$((PASS+1)); } || { echo "FAIL  无法解析 rev/alert id"; FAIL=$((FAIL+1)); }
+
+echo "== 13. rev 未变时只回 unchanged，不重发清单 =="
+U=$(curl -sS "$BASE/api/pulls?rev=$REV")
+if printf '%s' "$U" | grep -qE '"unchanged"[[:space:]]*:[[:space:]]*true' && ! printf '%s' "$U" | grep -q '"alerts"'; then
+  echo "PASS  清单没变：unchanged 且不含 alerts"; PASS=$((PASS+1))
+else
+  echo "FAIL  未按增量契约返回：$U"; FAIL=$((FAIL+1))
+fi
+OLDREV=$((REV - 1))
+FULL=$(curl -sS "$BASE/api/pulls?rev=$OLDREV")
+printf '%s' "$FULL" | grep -q '"alerts"' && { echo "PASS  旧 rev 轮询返回全量清单（断线恢复）"; PASS=$((PASS+1)); } || { echo "FAIL  旧 rev 未返回全量"; FAIL=$((FAIL+1)); }
+
+echo "== 14. 点「已撤下」按提示实例确认 A（JSON，无重载） =="
+R=$(curl -sS -X POST -H 'Accept: application/json' "$BASE/pull-alerts/$AID/confirm")
+check "确认成功 ok=true" "$R" '"ok":true'
+check "首次确认非 duplicate" "$R" '"duplicate":false'
+N=$(printf '%s' "$R" | grep -oE '"status"[[:space:]]*:[[:space:]]*"open"' | wc -l)
+[ "$N" = "2" ] && { echo "PASS  确认后响应清单剩 2 条"; PASS=$((PASS+1)); } || { echo "FAIL  确认后清单数=$N（应为 2）"; FAIL=$((FAIL+1)); }
+H=$(req "$BASE/")
+N=$(printf '%s' "$H" | grep -o 'class="pull"' | wc -l)
+[ "$N" = "2" ] && { echo "PASS  页面行内「须撤下」标记剩 2 处"; PASS=$((PASS+1)); } || { echo "FAIL  行内标记数=$N（应为 2）"; FAIL=$((FAIL+1)); }
+
+echo "== 15. 两端交错：同一旧提示重复确认 → 幂等 duplicate =="
+R=$(curl -sS -X POST -H 'Accept: application/json' "$BASE/pull-alerts/$AID/confirm")
+check "重复确认幂等" "$R" '"duplicate":true'
+
+echo "== 16. 同桶清掉旧提示后再次被标记，迟到的旧确认应退回(409)并带新提示 =="
+req "$BASE/ops/2/correct" --data-urlencode 'grams=200' >/dev/null   # 恢复合格，自动关闭 B/C
+req "$BASE/ops/2/correct" --data-urlencode 'grams=150' >/dev/null   # 再次标记，产生新 episode
+P2=$(curl -sS "$BASE/api/pulls")
+NEW_AID=$(printf '%s' "$P2" | grep -oE '"id"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -1)
+[ "$NEW_AID" != "$AID" ] && { echo "PASS  A桶新提示 id=$NEW_AID 不同于旧提示 $AID"; PASS=$((PASS+1)); } || { echo "FAIL  新提示 id 未变化"; FAIL=$((FAIL+1)); }
+CODE=$(curl -sS -o /tmp/smoke-stale.json -w '%{http_code}' -X POST -H 'Accept: application/json' "$BASE/pull-alerts/$AID/confirm")
+[ "$CODE" = "409" ] && { echo "PASS  迟到旧确认被退回 HTTP 409"; PASS=$((PASS+1)); } || { echo "FAIL  旧确认状态码=$CODE（应为 409）"; FAIL=$((FAIL+1)); }
+check "退回响应标记 stale" "$(cat /tmp/smoke-stale.json)" '"stale":true'
+check "退回响应带回新提示 id" "$(cat /tmp/smoke-stale.json)" "\"id\":$NEW_AID"
+P3=$(curl -sS "$BASE/api/pulls")
+check "新提示仍在当前清单" "$P3" "\"id\":$NEW_AID"
+if printf '%s' "$P3" | grep -qF "\"id\":$AID"; then
+  echo "FAIL  旧提示 $AID 仍出现在开放清单中"; FAIL=$((FAIL+1))
+else
+  echo "PASS  旧提示 $AID 未被重新打开"; PASS=$((PASS+1))
+fi
+
+echo "== 17. 确认新提示；无 JS 表单路径返回 302；旧 clear_pull 路由兼容 =="
+R=$(curl -sS -X POST -H 'Accept: application/json' "$BASE/pull-alerts/$NEW_AID/confirm")
+check "新提示确认成功" "$R" '"ok":true'
+BID=$(printf '%s' "$(curl -sS "$BASE/api/pulls")" | grep -oE '"id"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -1)
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/pull-alerts/$BID/confirm")
+[ "$CODE" = "302" ] && { echo "PASS  表单方式确认返回 302 重定向"; PASS=$((PASS+1)); } || { echo "FAIL  表单确认状态码=$CODE（应为 302）"; FAIL=$((FAIL+1)); }
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/buckets/3/clear_pull")
+[ "$CODE" = "302" ] && { echo "PASS  旧 /buckets/3/clear_pull 路由仍可用(302)"; PASS=$((PASS+1)); } || { echo "FAIL  clear_pull 状态码=$CODE"; FAIL=$((FAIL+1)); }
+P5=$(curl -sS "$BASE/api/pulls")
+check "全部确认后清单为空" "$P5" '"alerts":[]'
+
+rm -f "$JAR" /tmp/smoke-stale.json
 echo
 echo "结果：$PASS 通过，$FAIL 失败"
 [ "$FAIL" = "0" ]
